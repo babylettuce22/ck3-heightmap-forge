@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- WinForms controls built on NoiseTool.Core: the parameter editor that builds itself from a
+       stage's DefineParams(), the stage list, and the pan/zoom preview. Shared by the Forge app
+       and by Ck3MapGen's Heightmap tab. -->
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <RootNamespace>NoiseTool</RootNamespace>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\NoiseTool.Core\NoiseTool.Core.csproj" />
+  </ItemGroup>
+
+</Project>

@@ -1,3 +1,5 @@
 <Solution>
-  <Project Path="NoiseTesting/NoiseTool.csproj" />
+  <Project Path="NoiseTool.Core/NoiseTool.Core.csproj" />
+  <Project Path="NoiseTool.Ui/NoiseTool.Ui.csproj" />
+  <Project Path="NoiseTool/NoiseTool.csproj" />
 </Solution>

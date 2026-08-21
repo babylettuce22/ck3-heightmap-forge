@@ -1,4 +1,4 @@
-namespace NoiseTesting
+namespace NoiseTool
 {
     internal static class Program
     {

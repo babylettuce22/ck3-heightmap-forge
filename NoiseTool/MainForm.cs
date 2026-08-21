@@ -1,9 +1,9 @@
-using NoiseTesting.Core;
-using NoiseTesting.Pipeline;
-using NoiseTesting.Stages;
-using NoiseTesting.UI;
+using NoiseTool.Core;
+using NoiseTool.Pipeline;
+using NoiseTool.Stages;
+using NoiseTool.UI;
 
-namespace NoiseTesting
+namespace NoiseTool
 {
     public sealed class MainForm : Form
     {

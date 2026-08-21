@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The heightmap pipeline as a library: noise, stages, caches, 16-bit PNG I/O and presets.
+       Shared by the standalone Forge app (NoiseTool) and by Ck3MapGen, which embeds the pipeline
+       as a heightmap source. No WinForms controls live here; UseWindowsForms is on only so that
+       HeightRenderer and HeightmapFile can use System.Drawing, which both consumers already have. -->
+  <PropertyGroup>
+    <OutputType>Library</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <RootNamespace>NoiseTool</RootNamespace>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- Required by the ComputeSharp source generators used for the GPU erosion stage. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="ComputeSharp" Version="3.2.0" />
+  </ItemGroup>
+
+</Project>

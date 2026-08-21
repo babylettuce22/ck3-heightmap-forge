@@ -1,17 +1,19 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
 
+  <!-- The standalone Forge app. Everything but the main window lives in NoiseTool.Core and
+       NoiseTool.Ui so that Ck3MapGen can embed the same pipeline. -->
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
+    <RootNamespace>NoiseTool</RootNamespace>
     <Nullable>enable</Nullable>
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
-    <!-- Required by the ComputeSharp source generators used for the GPU erosion stage. -->
-    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="ComputeSharp" Version="3.2.0" />
+    <ProjectReference Include="..\NoiseTool.Core\NoiseTool.Core.csproj" />
+    <ProjectReference Include="..\NoiseTool.Ui\NoiseTool.Ui.csproj" />
   </ItemGroup>
 
 </Project>
