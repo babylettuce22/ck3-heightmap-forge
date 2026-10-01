@@ -106,7 +106,9 @@ namespace NoiseTool.Stages
                 ? input.ResampleCubic(tw, th)
                 : input.Resample(tw, th);
 
-            // Catmull-Rom can overshoot slightly at sharp edges.
+            // ResampleCubic holds each value between the samples it sits between, so there is no
+            // ringing left to clean up here; this is belt and braces against a stage upstream
+            // having left something fractionally outside the range.
             result.Clamp01();
             return result;
         }

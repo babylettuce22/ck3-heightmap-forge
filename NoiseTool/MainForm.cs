@@ -87,6 +87,9 @@ namespace NoiseTool
             // Stage defaults throughout match the vanilla-size preset that produced good output,
             // so the app opens on a known-good map rather than on untuned starting values.
             _pipeline.Add(new ContinentStage());
+            // Base Relief sits directly on the generator's plateau, underneath everything else,
+            // so the ground the mountain and hill passes leave alone still has a surface.
+            _pipeline.Add(new BaseReliefStage());
             _pipeline.Add(new RidgeStage());
             _pipeline.Add(new HillStage());
             _pipeline.Add(new ContrastStage());

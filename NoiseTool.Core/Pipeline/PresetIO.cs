@@ -25,7 +25,13 @@ namespace NoiseTool.Pipeline
     public static class PresetIO
     {
         public const string FormatId = "ck3-heightmap-forge-preset";
-        public const int CurrentVersion = 1;
+
+        /// <summary>
+        /// 2 added painted layers. A version 1 file still loads exactly as it did — it simply has
+        /// no layers to restore — and a version 2 file opened by an older build loses the paint
+        /// and keeps everything else, which is the same tolerance the rest of this format has.
+        /// </summary>
+        public const int CurrentVersion = 2;
         public const string FileFilter = "Heightmap preset (*.json)|*.json|All files|*.*";
 
         private static readonly JsonSerializerOptions Options = new()
@@ -62,11 +68,123 @@ namespace NoiseTool.Pipeline
                 }).ToList(),
             };
 
+            SaveLayers(pipeline, path, dto);
+
             // Write to a temporary file first: a crash midway through must not leave the user
             // with a truncated preset where a working one used to be.
             string temp = path + ".tmp";
             File.WriteAllText(temp, JsonSerializer.Serialize(dto, Options));
             File.Move(temp, path, overwrite: true);
+        }
+
+        /// <summary>Where a preset's painted layers live: a folder beside it, named after it.</summary>
+        public static string LayerDirectory(string presetPath)
+            => Path.Combine(Path.GetDirectoryName(presetPath) ?? ".",
+                            Path.GetFileNameWithoutExtension(presetPath) + ".layers");
+
+        /// <summary>
+        /// Writes every painted layer as a 16-bit PNG beside the preset and records the file names
+        /// in the DTO. Empty layers are skipped, so a pipeline nobody painted on writes no folder
+        /// at all and the preset stays a single file.
+        ///
+        /// The images are readable pictures of the paint in their own right, which is deliberate:
+        /// a mask you can open in an image editor is one you can fix by hand.
+        /// </summary>
+        private static void SaveLayers(HeightPipeline pipeline, string path, PresetDto dto)
+        {
+            string directory = LayerDirectory(path);
+            var written = new List<string>();
+
+            for (int i = 0; i < pipeline.Stages.Count; i++)
+            {
+                if (pipeline.Stages[i] is not IPaintable paintable) continue;
+
+                var files = new Dictionary<string, string>(StringComparer.Ordinal);
+                foreach (var channel in paintable.Channels)
+                {
+                    if (!channel.Layer.IsEmpty)
+                        files[channel.Key] = WriteLayer(directory, i, channel.Key, channel.Layer, written);
+
+                    if (channel.Aux is { IsEmpty: false } aux)
+                        files[channel.Key + ":aux"] = WriteLayer(directory, i, channel.Key + "-aux", aux, written);
+                }
+
+                if (files.Count > 0) dto.Stages![i].Layers = files;
+            }
+
+            // Layers erased since the last save would otherwise linger and be reloaded.
+            if (Directory.Exists(directory))
+                foreach (string stale in Directory.EnumerateFiles(directory, "*.png"))
+                    if (!written.Contains(Path.GetFileName(stale), StringComparer.OrdinalIgnoreCase))
+                        TryDelete(stale);
+        }
+
+        private static string WriteLayer(string directory, int index, string key, PaintLayer layer, List<string> written)
+        {
+            Directory.CreateDirectory(directory);
+            string name = $"{index:00}-{Sanitise(key)}.png";
+            layer.Save(Path.Combine(directory, name));
+            written.Add(name);
+            return name;
+        }
+
+        private static string Sanitise(string key)
+        {
+            var chars = key.Select(c => char.IsLetterOrDigit(c) || c == '-' || c == '_' ? c : '-');
+            return new string(chars.ToArray());
+        }
+
+        private static void TryDelete(string file)
+        {
+            try { File.Delete(file); }
+            catch (Exception) { /* a layer we could not clean up is clutter, not a failure */ }
+        }
+
+        /// <summary>
+        /// Restores a stage's painted layers from the files the preset names. Missing or unreadable
+        /// files are reported and skipped: a preset whose layer folder was moved should still open
+        /// with its pipeline intact rather than refuse.
+        /// </summary>
+        private static void LoadLayers(PipelineStage stage, StageDto dto, string presetPath, List<string> warnings)
+        {
+            if (dto.Layers is null || dto.Layers.Count == 0) return;
+            if (stage is not IPaintable paintable) return;
+
+            string directory = LayerDirectory(presetPath);
+            var channels = paintable.Channels.ToDictionary(c => c.Key, StringComparer.Ordinal);
+
+            foreach (var (key, file) in dto.Layers)
+            {
+                bool aux = key.EndsWith(":aux", StringComparison.Ordinal);
+                string channelKey = aux ? key[..^4] : key;
+
+                if (!channels.TryGetValue(channelKey, out var channel))
+                {
+                    warnings.Add($"{stage.DisplayName}: painted layer '{channelKey}' is not something "
+                               + "this stage has any more, and was skipped.");
+                    continue;
+                }
+
+                var target = aux ? channel.Aux : channel.Layer;
+                if (target is null) continue;
+
+                string full = Path.Combine(directory, file);
+                if (!File.Exists(full))
+                {
+                    warnings.Add($"{stage.DisplayName}: painted layer file '{file}' is missing, so "
+                               + $"the {channel.Label} paint was not restored.");
+                    continue;
+                }
+
+                try
+                {
+                    target.LoadFrom(full);
+                }
+                catch (Exception e) when (e is InvalidDataException or IOException)
+                {
+                    warnings.Add($"{stage.DisplayName}: painted layer '{file}' could not be read ({e.Message}).");
+                }
+            }
         }
 
         public static PresetLoadResult Load(HeightPipeline pipeline, string path)
@@ -119,6 +237,7 @@ namespace NoiseTool.Pipeline
 
                 stage.Enabled = sd.Enabled;
                 ApplyParams(stage, sd, warnings);
+                LoadLayers(stage, sd, path, warnings);
                 stages.Add(stage);
             }
 
@@ -285,6 +404,9 @@ namespace NoiseTool.Pipeline
             public string? Name { get; set; }
             public bool Enabled { get; set; } = true;
             public Dictionary<string, object?>? Params { get; set; }
+
+            /// <summary>Painted layers: channel key (plus ":aux") to file name inside the layer folder.</summary>
+            public Dictionary<string, string>? Layers { get; set; }
         }
     }
 }

@@ -34,7 +34,7 @@ namespace NoiseTool.Stages
     /// Everything is sampled in normalised 0..1 map space, so a 1024px preview and an
     /// 8192px export are the same map — the export just resolves more detail.
     /// </summary>
-    public sealed class ContinentStage : PipelineStage
+    public sealed class ContinentStage : PipelineStage, IPaintable
     {
         public override string DisplayName => "Continents";
 
@@ -127,7 +127,8 @@ namespace NoiseTool.Stages
                 Tooltip = "Deletes islands and fills inlets and lakes smaller than this, as a "
                         + "fraction of map height. Thresholded fractal noise always leaves a "
                         + "scatter of single-cell specks; on flat land every one of them is visible. "
-                        + "0 disables the cleanup and is noticeably faster.",
+                        + "0 disables the cleanup and is noticeably faster. Applied after any "
+                        + "painting, so it tidies a brushed coastline as readily as a generated one.",
             },
 
             new FloatParam
@@ -225,14 +226,64 @@ namespace NoiseTool.Stages
             },
         };
 
+        // ------------------------------------------------------------------ painting
+        //
+        // The one brush the generator owns: where land is. Painted after the morphological
+        // cleanup and before the distance transform, so a painted coast gets exactly the same
+        // ramp and shelf profile a generated one does — and the contract that only the
+        // generator moves the coastline stays intact. Lazy: the standalone pipeline never
+        // allocates a layer.
+
+        private PaintLayer? _coastPaint;
+        private IReadOnlyList<PaintChannel>? _channels;
+
+        /// <summary>Materialises on first access, so a stage nobody paints on allocates nothing.</summary>
+        public IReadOnlyList<PaintChannel> Channels
+        {
+            get
+            {
+                if (_channels is null) EnsureLayers(2048, 1024);
+                return _channels!;
+            }
+        }
+
+        public void EnsureLayers(int width, int height)
+        {
+            if (_coastPaint is null) _coastPaint = new PaintLayer(width, height);
+            else _coastPaint.Resample(width, height);
+
+            _channels ??= new[]
+            {
+                new PaintChannel
+                {
+                    Key = "coast", Label = "Coastline", Layer = _coastPaint,
+                    Hint = "Forces land or sea. Painted coasts get the same beach ramp and "
+                         + "shelf as generated ones.",
+                    Tools = new[] { PaintTool.Land, PaintTool.Sea, PaintTool.Erase },
+                },
+            };
+        }
+
+        public override string Fingerprint()
+            => _channels is null
+                ? base.Fingerprint()
+                : base.Fingerprint() + Painting.Fingerprint(_channels);
+
         /// <summary>
         /// The coastline, and the distance field derived from it. Everything expensive in this
         /// stage produces one of these two and nothing else.
         /// </summary>
         private sealed record Coastline(bool[] Land, float[] Sdf, string Key);
 
+        /// <summary>
+        /// The continent-shaping noise and the level the coastline sits at within it — everything
+        /// expensive that a brush stroke cannot change. Cached as the field rather than as a
+        /// thresholded mask so that painting can bias the noise and be thresholded *with* it.
+        /// </summary>
+        private sealed record ShapeCache(float[] Shape, float Threshold, float Spread, string Key);
+
         private Coastline? _coast;
-        private readonly object _coastLock = new();
+        private ShapeCache? _shape;
 
         public override HeightField Process(HeightField? input, StageContext ctx)
         {
@@ -264,34 +315,64 @@ namespace NoiseTool.Stages
         /// </summary>
         private Coastline GetCoastline(StageContext ctx, int w, int h)
         {
-            string key = CoastlineKey(ctx, w, h);
+            var paint = _coastPaint;
+            bool painted = paint is { IsEmpty: false };
+
+            string rawKey = RawMaskKey(ctx, w, h);
+            string key = CoastlineKey(ctx, w, h) + (painted ? "|paint=" + paint!.Version : "");
 
             var cached = Volatile.Read(ref _coast);
             if (cached is not null && cached.Key == key) return cached;
 
-            var p = Params;
-            var shape = BuildShapeField(ctx, w, h);
-            ctx.Cancellation.ThrowIfCancellationRequested();
-
-            // Hard mask first: the land fraction is a property of the coastline, and settling
-            // it before any elevation exists is what keeps it independent of the height profile.
-            float threshold = shape.Percentile(1f - p.GetFloat("landFraction"));
-            var land = new bool[shape.Data.Length];
-            Parallel.For(0, land.Length, i => land[i] = shape.Data[i] > threshold);
-
-            float minFeatureCells = p.GetFloat("minFeature") * h;
-            if (minFeatureCells >= 0.5f)
+            // The noise pass dwarfs everything a stroke changes, so it is cached on its own key:
+            // painting re-runs only the threshold, the cleanup and the distance transform, which
+            // is what keeps the coast brush interactive.
+            var cachedShape = Volatile.Read(ref _shape);
+            ShapeCache shape;
+            if (cachedShape is not null && cachedShape.Key == rawKey)
             {
-                // Opening deletes islands and severs threads thinner than the radius; closing
-                // fills the matching pinholes and inlets. Run back to back the two are
-                // erode(r), dilate(2r), erode(r) — the middle step doing both dilations at once.
-                land = Grow(land, w, h, -minFeatureCells);
-                ctx.Cancellation.ThrowIfCancellationRequested();
-                land = Grow(land, w, h, 2f * minFeatureCells);
-                ctx.Cancellation.ThrowIfCancellationRequested();
-                land = Grow(land, w, h, -minFeatureCells);
-                ctx.Cancellation.ThrowIfCancellationRequested();
+                shape = cachedShape;
             }
+            else
+            {
+                shape = BuildShape(ctx, w, h, rawKey);
+                if ((long)w * h <= MaxCacheCells) Volatile.Write(ref _shape, shape);
+                else Volatile.Write(ref _shape, null);
+            }
+
+            // Painting biases the noise and the result is thresholded once, rather than
+            // thresholding the noise and then overriding the answer.
+            //
+            // Overriding produced *two* contours — the coastline the noise drew and the contour
+            // where the brush passed some strength — and wherever they ran close and roughly
+            // parallel, which is exactly what trimming a coast back looks like, the land caught
+            // between them survived as a ribbon a cell or two wide. Biasing leaves one contour,
+            // so there is no band for a ribbon to live in, and a light stroke now nudges the
+            // shoreline instead of doing nothing until it crosses a threshold.
+            var source = shape.Shape;
+            float level = shape.Threshold;
+            var land = new bool[source.Length];
+
+            if (painted)
+            {
+                float push = shape.Spread;
+                Parallel.For(0, h, new ParallelOptions { CancellationToken = ctx.Cancellation }, y =>
+                {
+                    float ny = (y + 0.5f) / h;
+                    int row = y * w;
+                    for (int x = 0; x < w; x++)
+                    {
+                        float s = paint!.Sample((x + 0.5f) / w, ny);
+                        land[row + x] = source[row + x] + s * push > level;
+                    }
+                });
+            }
+            else
+            {
+                Parallel.For(0, land.Length, i => land[i] = source[i] > level);
+            }
+
+            land = Cleanup(land, w, h, Params.GetFloat("minFeature") * h);
 
             var result = new Coastline(land, DistanceField.Signed(land, w, h), key);
 
@@ -304,8 +385,54 @@ namespace NoiseTool.Stages
             return result;
         }
 
+        /// <summary>
+        /// The continent noise, the level the requested land fraction falls at within it, and how
+        /// far the field spreads. The expensive half of this stage, and the half a brush stroke
+        /// cannot change, which is why it is cached separately.
+        /// </summary>
+        private ShapeCache BuildShape(StageContext ctx, int w, int h, string key)
+        {
+            var field = BuildShapeField(ctx, w, h);
+            ctx.Cancellation.ThrowIfCancellationRequested();
+
+            // The land fraction is a property of the coastline, and settling it before any
+            // elevation exists is what keeps it independent of the height profile. Taken on the
+            // *unpainted* field on purpose: were it recomputed with the paint applied, brushing
+            // sea into one bay would conjure replacement land somewhere else on the map to hold
+            // the fraction, which is not what anyone means by painting a coastline.
+            float threshold = field.Percentile(1f - Params.GetFloat("landFraction"));
+
+            // How hard a full-strength stroke has to push to be certain of crossing the
+            // threshold from anywhere in the field. The spread of the noise itself is that
+            // scale, and taking it from percentiles rather than the extremes keeps one freak
+            // cell from making every stroke weaker.
+            float spread = MathF.Max(field.Percentile(0.99f) - field.Percentile(0.01f), 1e-4f);
+
+            return new ShapeCache(field.Data, threshold, spread, key);
+        }
+
         /// <summary>Above this, holding a mask and a distance field costs more than rebuilding them.</summary>
         private const long MaxCacheCells = 16_000_000;
+
+        /// <summary>
+        /// Opens then closes the land set, which deletes islands and severs threads thinner than
+        /// the radius, then fills the matching pinholes and inlets.
+        ///
+        /// Runs on the finished mask — after any painting — so a coast the user drew is held to
+        /// the same standard as one the noise produced. Doing it before the override was the bug
+        /// that let brushed coastlines keep their slivers.
+        /// </summary>
+        private static bool[] Cleanup(bool[] land, int w, int h, float cells)
+        {
+            if (cells < 0.5f) return land;
+
+            // Run back to back the two are erode(r), dilate(2r), erode(r) — the middle step
+            // doing both dilations at once.
+            land = Grow(land, w, h, -cells);
+            land = Grow(land, w, h, 2f * cells);
+            land = Grow(land, w, h, -cells);
+            return land;
+        }
 
         /// <summary>
         /// Everything the coastline depends on. Built from every parameter *except* the ones
@@ -319,7 +446,19 @@ namespace NoiseTool.Stages
             "shelfWidth", "shoreDrop", "shoreDepth", "oceanFloor",
         };
 
-        private string CoastlineKey(StageContext ctx, int w, int h)
+        private string CoastlineKey(StageContext ctx, int w, int h) => Key(ctx, w, h, ElevationOnlyKeys);
+
+        /// <summary>
+        /// Identity of the noise-and-threshold mask, which unlike the coastline does not depend on
+        /// the cleanup radius — so changing Minimum Feature Size re-runs the morphology without
+        /// paying for the noise pass again.
+        /// </summary>
+        private string RawMaskKey(StageContext ctx, int w, int h) => Key(ctx, w, h, NotInRawMask);
+
+        private static readonly HashSet<string> NotInRawMask =
+            new(ElevationOnlyKeys) { "minFeature" };
+
+        private string Key(StageContext ctx, int w, int h, HashSet<string> exclude)
         {
             var sb = new System.Text.StringBuilder();
             sb.Append(w).Append('x').Append(h)
@@ -328,7 +467,7 @@ namespace NoiseTool.Stages
 
             foreach (var d in Params.Definitions)
             {
-                if (ElevationOnlyKeys.Contains(d.Key)) continue;
+                if (exclude.Contains(d.Key)) continue;
                 sb.Append('|').Append(d.Key).Append('=')
                   .Append(Convert.ToString(Params.Get(d.Key),
                                            System.Globalization.CultureInfo.InvariantCulture));

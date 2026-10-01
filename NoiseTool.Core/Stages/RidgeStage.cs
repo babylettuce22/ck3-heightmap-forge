@@ -160,6 +160,15 @@ namespace NoiseTool.Stages
                 Min = 0.2f, Max = 1f, Default = 1f, Decimals = 3,
                 Tooltip = "Hard cap on output, leaving headroom for later detail passes.",
             },
+            new FloatParam
+            {
+                Key = "softCeiling", Label = "Ceiling Softness", Group = "Height",
+                Min = 0f, Max = 0.3f, Default = 0f, Decimals = 3,
+                Tooltip = "Rounds crests off as they near the Ceiling instead of cutting them flat. "
+                        + "Heights within this distance below it are eased toward it and never quite "
+                        + "reach it. 0 is a hard cap, which turns any crest that overshoots into a "
+                        + "flat-topped summit.",
+            },
 
             new BoolParam
             {
@@ -202,6 +211,7 @@ namespace NoiseTool.Stages
             float followInland = p.GetFloat("followInland");
             float inlandScale = MathF.Max(p.GetFloat("inlandScale"), 1e-5f);
             float ceiling = p.GetFloat("ceiling");
+            float softCeiling = p.GetFloat("softCeiling");
             bool landOnly = p.GetBool("landOnly");
 
             float sea = ctx.SeaLevel;
@@ -324,7 +334,9 @@ namespace NoiseTool.Stages
                     // a flat subtraction and the coastal ramp has barely any height to give, so
                     // a plain clamp turns the whole shoreline into dead-level ground.
                     float floor = height > sea ? TerrainNoise.LandFloor(height, sea) : 0f;
-                    result.Data[i] = Math.Clamp(v, floor, ceiling);
+                    result.Data[i] = softCeiling > 0f
+                        ? MathF.Max(TerrainNoise.SoftCeiling(v, ceiling, softCeiling), floor)
+                        : Math.Clamp(v, floor, ceiling);
                 }
             });
 

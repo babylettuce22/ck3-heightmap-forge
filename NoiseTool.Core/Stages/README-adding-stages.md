@@ -59,6 +59,62 @@ with nothing on screen to suggest why.
 
 ---
 
+## Adding a stage the user can paint into
+
+Implement `IPaintable`. The stage owns its layers, hands them out as channels, samples them in
+`Process`, and folds their versions into its fingerprint:
+
+```csharp
+public sealed class MyStage : PipelineStage, IPaintable
+{
+    private PaintLayer? _layer;
+    private IReadOnlyList<PaintChannel>? _channels;
+
+    public IReadOnlyList<PaintChannel> Channels
+    {
+        get { if (_channels is null) EnsureLayers(2048, 1024); return _channels!; }
+    }
+
+    public void EnsureLayers(int width, int height)
+    {
+        if (_layer is null) _layer = new PaintLayer(width, height);
+        else _layer.Resample(width, height);
+
+        _channels ??= new[]
+        {
+            new PaintChannel
+            {
+                Key = "mask", Label = "My Mask", Layer = _layer,
+                Hint = "One line saying what painting here does.",
+                Tools = new[] { PaintTool.Raise, PaintTool.Lower, PaintTool.Erase },
+            },
+        };
+    }
+
+    public override string Fingerprint()
+        => _channels is null ? base.Fingerprint() : base.Fingerprint() + Painting.Fingerprint(_channels);
+}
+```
+
+The host builds the brush palette from `Channels` and saves the layers beside the preset. Nothing
+in the UI needs touching.
+
+| Rule | Why |
+| --- | --- |
+| Create layers lazily | A pipeline nobody paints on must allocate nothing. `Channels` is what materialises them, so never touch it from `Process`. |
+| Sample by normalised position | `layer.Sample(nx, ny)` reads bilinearly, so one stroke means the same thing at 1024px and at 18432px. |
+| Never materialise a layer at export size | Layers live at an authoring resolution — a couple of thousand pixels — and are *read* at whatever size the stage is running. Three channels expanded to 18432×9216 would cost more than the heightmap. |
+| Fold versions into `Fingerprint` | A stroke has to invalidate exactly the caches a slider would. `Painting.Fingerprint` is that suffix. |
+| Return the input untouched when nothing is painted | Costs nothing and keeps a stage that is merely *present* out of the way. Check `layer.IsEmpty`. |
+| Do not move cells across `SeaLevel` | The waterline rule applies to brushes exactly as it does to parameters. `HeightPaintStage` clamps each cell back to the side it started on; only a generator may move the coast, which is why the coast brush lives on `ContinentStage`. |
+| Split your caches | Painting re-runs the stage on every stroke. Cache the expensive part that strokes *cannot* affect separately — `ContinentStage` keys its noise-and-morphology mask on the parameters alone and only the override plus the distance transform re-run per stroke. |
+
+Layers are stored as 16-bit greyscale PNGs in a `<preset-name>.layers` folder beside the preset,
+one per channel, with 0 at mid-grey. They are ordinary images on purpose: a mask you can open in an
+image editor is one you can repair by hand.
+
+---
+
 ## Presets
 
 Stages serialise themselves — nothing to write. A preset stores the stage's **CLR type name**
@@ -260,6 +316,10 @@ for it when you *want* terrain to inherit the continent noise — it needs no di
 and the rolling plains it produces already give water somewhere to run before any mountain
 stage exists. Continents leaves that job to the stages after it.
 
+Do not confuse it with **Base Relief**, which is under `Terrain`, not `Generate`. Base Noise
+*replaces* the generator and decides the coastline; Base Relief runs after one and only textures
+the ground it was handed.
+
 Practical consequences of starting flat:
 
 | | |
@@ -267,6 +327,37 @@ Practical consequences of starting flat:
 | Land fraction is exact | Settled by percentile threshold on the mask, before any height exists, so it cannot drift when you retune the elevation profile. Cleanup then moves it by a fraction of a percent. |
 | Speckle has to go | Thresholded fBm always leaves single-cell islands and pinholes. A height curve used to hide them; a flat plateau does not. `Minimum Feature Size` opens then closes the mask to delete them. |
 | `Follow Terrain` stops working | Every land cell is the same height, so elevation cannot discriminate. `RidgeStage` grew a `Follow Inland` control for this — see below. |
+| Ground nothing selects stays literally flat | Ridges raises the belts it picks and Hills fills the flats it finds, and what neither claims keeps the plateau value exactly. `BaseReliefStage` exists for that residue. |
+
+### Base Relief is the ground layer, not a second hill pass
+
+`BaseReliefStage` runs directly after the generator, underneath everything else, and adds
+broad zero-mean undulation to **all** land unconditionally at a fraction of `HillStage`'s
+amplitude. The two are easy to confuse and the difference is the whole point:
+
+| | `HillStage` | `BaseReliefStage` |
+| --- | --- | --- |
+| Where | Only flat ground, gated on local slope, varied by region | Everywhere, no gate |
+| Amplitude | `0.12` default — a landform | `0.025` default — the absence of flatness |
+| Reads as | Downs and river country | Nothing in particular, which is correct |
+
+Measured on the default pipeline at 2048×1024, the plateau puts **86.2% of land cells on one
+identical 16-bit value**; with Base Relief in front of Ridges that falls to **0.08%**, land
+fraction is unchanged to three decimals, and no cell crosses the waterline in either
+direction. Land slope p50 goes 0.00 → 0.75, well under the `Slope Limit` of 4, so the hill
+pass still applies everywhere it did before.
+
+Two things it must not do, both handled in the stage:
+
+- **Rumple the coast.** The coastal ramp spends the whole land range over a few thousandths
+  of the map, so uniform relief on it wrecks the taper `ContinentStage` built. `Shore Fade`
+  scales amplitude by height above the waterline, which costs no distance transform and is
+  inert inland — on a flat plateau every interior cell is equally far above sea. The measured
+  ring-by-ring coastal profile moves by under 40 of 65535.
+- **Move a cell across `SeaLevel`.** A zero-mean field pushes shallow land under and lifts
+  shallow seabed out. `TerrainNoise.LandFloor` caps the descent and `TerrainNoise.SeabedCeiling`
+  — its mirror image, added for this — caps the lift, so each side compresses near the
+  waterline instead of clamping flat against it.
 
 ## Starting from an existing heightmap
 

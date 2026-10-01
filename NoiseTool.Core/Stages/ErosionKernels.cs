@@ -22,6 +22,11 @@ namespace NoiseTool.Stages
     //
     // Every kernel writes only its own cell. Where a pass needs to read neighbours of a
     // buffer it also modifies, terrain is double-buffered rather than updated in place.
+    //
+    // ErodeDepositKernel and AdvectSedimentKernel both need the net discharge through a cell as
+    // a vector: every pipe's outflow and the matching inflow from the opposite neighbour, each
+    // along its own direction, halved, with corner pipes counting one cell along both axes. The
+    // code is repeated in each, because ComputeSharp cannot pass a buffer to a helper.
 
     /// <summary>Uniform rainfall.</summary>
     [ThreadGroupSize(DefaultThreadGroupSizes.XY)]
@@ -43,14 +48,25 @@ namespace NoiseTool.Stages
         }
     }
 
-    /// <summary>Outflow flux per pipe, scaled so a cell can never drain more water than it holds.</summary>
+    /// <summary>
+    /// Outflow flux per pipe, scaled so a cell can never drain more water than it holds.
+    ///
+    /// With <c>diagonal</c> set, each cell also has pipes to its four corner neighbours, in
+    /// <c>fluxD</c> as (up-left, up-right, down-left, down-right). Four pipes alone let water
+    /// cross a slope only along the grid axes, so an even slope drains as a set of independent
+    /// rows or columns and erodes into stripes along whichever axis it faces. The pipes are
+    /// weighted 2/3 straight and 1/6 diagonal: that keeps the total conductance of the four-pipe
+    /// grid, so a preset's discharges and cutting strength mean what they did, and it is the
+    /// 4:1 ratio that makes the stencil isotropic to fourth order.
+    /// </summary>
     [ThreadGroupSize(DefaultThreadGroupSizes.XY)]
     [GeneratedComputeShaderDescriptor]
     internal readonly partial struct FluxKernel(
         ReadWriteBuffer<float> terrain,
         ReadWriteBuffer<float> water,
         ReadWriteBuffer<Float4> flux,
-        int width, int height, float dt, float gravity, float damping) : IComputeShader
+        ReadWriteBuffer<Float4> fluxD,
+        int width, int height, float dt, float gravity, float damping, int diagonal) : IComputeShader
     {
         public void Execute()
         {
@@ -62,38 +78,72 @@ namespace NoiseTool.Stages
             float h = terrain[i] + d;
             Float4 f = flux[i] * damping;
 
+            float straight = diagonal != 0 ? 2f / 3f : 1f;
+            float gs = dt * gravity * straight;
+
             float fl = 0f, fr = 0f, fu = 0f, fd = 0f;
 
             if (x > 0)
             {
                 int n = i - 1;
-                fl = Hlsl.Max(0f, f.X + dt * gravity * (h - (terrain[n] + water[n])));
+                fl = Hlsl.Max(0f, f.X + gs * (h - (terrain[n] + water[n])));
             }
             if (x < width - 1)
             {
                 int n = i + 1;
-                fr = Hlsl.Max(0f, f.Y + dt * gravity * (h - (terrain[n] + water[n])));
+                fr = Hlsl.Max(0f, f.Y + gs * (h - (terrain[n] + water[n])));
             }
             if (y > 0)
             {
                 int n = i - width;
-                fu = Hlsl.Max(0f, f.Z + dt * gravity * (h - (terrain[n] + water[n])));
+                fu = Hlsl.Max(0f, f.Z + gs * (h - (terrain[n] + water[n])));
             }
             if (y < height - 1)
             {
                 int n = i + width;
-                fd = Hlsl.Max(0f, f.W + dt * gravity * (h - (terrain[n] + water[n])));
+                fd = Hlsl.Max(0f, f.W + gs * (h - (terrain[n] + water[n])));
             }
 
-            float sum = fl + fr + fu + fd;
+            float ful = 0f, fur = 0f, fdl = 0f, fdr = 0f;
+            if (diagonal != 0)
+            {
+                Float4 g = fluxD[i] * damping;
+                float gd = dt * gravity * (1f / 6f);
+                bool left = x > 0, right = x < width - 1, up = y > 0, down = y < height - 1;
+
+                if (up && left)
+                {
+                    int n = i - width - 1;
+                    ful = Hlsl.Max(0f, g.X + gd * (h - (terrain[n] + water[n])));
+                }
+                if (up && right)
+                {
+                    int n = i - width + 1;
+                    fur = Hlsl.Max(0f, g.Y + gd * (h - (terrain[n] + water[n])));
+                }
+                if (down && left)
+                {
+                    int n = i + width - 1;
+                    fdl = Hlsl.Max(0f, g.Z + gd * (h - (terrain[n] + water[n])));
+                }
+                if (down && right)
+                {
+                    int n = i + width + 1;
+                    fdr = Hlsl.Max(0f, g.W + gd * (h - (terrain[n] + water[n])));
+                }
+            }
+
+            float sum = fl + fr + fu + fd + ful + fur + fdl + fdr;
             if (sum > 0f)
             {
                 // Cell area is 1, so the available volume is simply the water depth.
                 float k = Hlsl.Min(1f, d / (sum * dt));
                 fl *= k; fr *= k; fu *= k; fd *= k;
+                ful *= k; fur *= k; fdl *= k; fdr *= k;
             }
 
             flux[i] = new Float4(fl, fr, fu, fd);
+            if (diagonal != 0) fluxD[i] = new Float4(ful, fur, fdl, fdr);
         }
     }
 
@@ -103,7 +153,8 @@ namespace NoiseTool.Stages
     internal readonly partial struct ApplyFluxKernel(
         ReadWriteBuffer<float> water,
         ReadWriteBuffer<Float4> flux,
-        int width, int height, float dt) : IComputeShader
+        ReadWriteBuffer<Float4> fluxD,
+        int width, int height, float dt, int diagonal) : IComputeShader
     {
         public void Execute()
         {
@@ -119,6 +170,18 @@ namespace NoiseTool.Stages
             if (x < width - 1) inflow += flux[i + 1].X;  // right neighbour flowing left
             if (y > 0) inflow += flux[i - width].W;      // upper neighbour flowing down
             if (y < height - 1) inflow += flux[i + width].Z;
+
+            if (diagonal != 0)
+            {
+                Float4 g = fluxD[i];
+                outflow += g.X + g.Y + g.Z + g.W;
+
+                bool left = x > 0, right = x < width - 1, up = y > 0, down = y < height - 1;
+                if (up && left) inflow += fluxD[i - width - 1].W;    // up-left neighbour flowing down-right
+                if (up && right) inflow += fluxD[i - width + 1].Z;   // up-right flowing down-left
+                if (down && left) inflow += fluxD[i + width - 1].Y;  // down-left flowing up-right
+                if (down && right) inflow += fluxD[i + width + 1].X; // down-right flowing up-left
+            }
 
             water[i] = Hlsl.Max(0f, water[i] + dt * (inflow - outflow));
         }
@@ -136,9 +199,11 @@ namespace NoiseTool.Stages
         ReadWriteBuffer<float> water,
         ReadWriteBuffer<float> sediment,
         ReadWriteBuffer<Float4> flux,
+        ReadWriteBuffer<Float4> fluxD,
         int width, int height,
         float capacity, float dissolve, float deposit,
-        float minTilt, float channelThreshold, float seaLevel, float coastFloor, int protectCoast) : IComputeShader
+        float minTilt, float channelThreshold, float seaLevel, float coastFloor, int protectCoast,
+        int diagonal) : IComputeShader
     {
         public void Execute()
         {
@@ -168,12 +233,24 @@ namespace NoiseTool.Stages
                 return;
             }
 
+            bool left = x > 0, right = x < width - 1, up = y > 0, down = y < height - 1;
             Float4 f = flux[i];
             float vx = 0f, vy = 0f;
-            if (x > 0) vx += flux[i - 1].Y - f.X;
-            if (x < width - 1) vx += f.Y - flux[i + 1].X;
-            if (y > 0) vy += flux[i - width].W - f.Z;
-            if (y < height - 1) vy += f.W - flux[i + width].Z;
+            if (left) vx += flux[i - 1].Y - f.X;
+            if (right) vx += f.Y - flux[i + 1].X;
+            if (up) vy += flux[i - width].W - f.Z;
+            if (down) vy += f.W - flux[i + width].Z;
+            if (diagonal != 0)
+            {
+                Float4 g = fluxD[i];
+                float ul = g.X, ur = g.Y, dl = g.Z, dr = g.W;
+                if (down && right) ul += fluxD[i + width + 1].X;
+                if (down && left) ur += fluxD[i + width - 1].Y;
+                if (up && right) dl += fluxD[i - width + 1].Z;
+                if (up && left) dr += fluxD[i - width - 1].W;
+                vx += ur + dr - ul - dl;
+                vy += dl + dr - ul - ur;
+            }
             vx *= 0.5f; vy *= 0.5f;
 
             float speed = Hlsl.Sqrt(vx * vx + vy * vy);
@@ -245,7 +322,8 @@ namespace NoiseTool.Stages
         ReadWriteBuffer<float> sedimentNext,
         ReadWriteBuffer<float> water,
         ReadWriteBuffer<Float4> flux,
-        int width, int height, float dt) : IComputeShader
+        ReadWriteBuffer<Float4> fluxD,
+        int width, int height, float dt, int diagonal) : IComputeShader
     {
         public void Execute()
         {
@@ -253,12 +331,24 @@ namespace NoiseTool.Stages
             if (x >= width || y >= height) return;
             int i = y * width + x;
 
+            bool left = x > 0, right = x < width - 1, up = y > 0, down = y < height - 1;
             Float4 f = flux[i];
             float qx = 0f, qy = 0f;
-            if (x > 0) qx += flux[i - 1].Y - f.X;
-            if (x < width - 1) qx += f.Y - flux[i + 1].X;
-            if (y > 0) qy += flux[i - width].W - f.Z;
-            if (y < height - 1) qy += f.W - flux[i + width].Z;
+            if (left) qx += flux[i - 1].Y - f.X;
+            if (right) qx += f.Y - flux[i + 1].X;
+            if (up) qy += flux[i - width].W - f.Z;
+            if (down) qy += f.W - flux[i + width].Z;
+            if (diagonal != 0)
+            {
+                Float4 g = fluxD[i];
+                float ul = g.X, ur = g.Y, dl = g.Z, dr = g.W;
+                if (down && right) ul += fluxD[i + width + 1].X;
+                if (down && left) ur += fluxD[i + width - 1].Y;
+                if (up && right) dl += fluxD[i - width + 1].Z;
+                if (up && left) dr += fluxD[i - width - 1].W;
+                qx += ur + dr - ul - dl;
+                qy += dl + dr - ul - ur;
+            }
             qx *= 0.5f; qy *= 0.5f;
 
             float depth = Hlsl.Max(water[i], 1e-4f);
@@ -288,23 +378,6 @@ namespace NoiseTool.Stages
 
             // Ensure advected sediment is non-negative
             sedimentNext[i] = Hlsl.Max(0f, top + (bottom - top) * ty);
-        }
-    }
-
-    /// <summary>Buffer copy, used to resolve the sediment advection ping-pong.</summary>
-    [ThreadGroupSize(DefaultThreadGroupSizes.XY)]
-    [GeneratedComputeShaderDescriptor]
-    internal readonly partial struct CopyKernel(
-        ReadWriteBuffer<float> source,
-        ReadWriteBuffer<float> destination,
-        int width, int height) : IComputeShader
-    {
-        public void Execute()
-        {
-            int x = ThreadIds.X, y = ThreadIds.Y;
-            if (x >= width || y >= height) return;
-            int i = y * width + x;
-            destination[i] = source[i];
         }
     }
 
@@ -346,13 +419,22 @@ namespace NoiseTool.Stages
 
     /// <summary>
     /// Thermal weathering: slopes steeper than the talus angle shed material to their lower neighbours.
+    ///
+    /// Soil creep rides along in the same pass: a slow levelling (a weighted Laplacian,
+    /// diagonals at half weight) that acts on every slope, where talus acts only past its angle.
+    /// Stream power alone has no length scale, so without a diffusive term the spacing of rills
+    /// shrinks towards the grid; creep sets the narrowest furrow that can survive. It levels
+    /// what erosion has changed — the terrain less the stage's <c>input</c> — and not the terrain
+    /// itself, so the ridges and hills the noise stages drew keep their edges.
     /// </summary>
     [ThreadGroupSize(DefaultThreadGroupSizes.XY)]
     [GeneratedComputeShaderDescriptor]
     internal readonly partial struct ThermalKernel(
         ReadWriteBuffer<float> terrain,
         ReadWriteBuffer<float> terrainNext,
-        int width, int height, float talus, float rate, float seaLevel, float coastFloor, int protectCoast) : IComputeShader
+        ReadWriteBuffer<float> input,
+        int width, int height, float talus, float rate, float creep,
+        float seaLevel, float coastFloor, int protectCoast) : IComputeShader
     {
         public void Execute()
         {
@@ -364,6 +446,8 @@ namespace NoiseTool.Stages
             if (b <= seaLevel) { terrainNext[i] = b; return; }
 
             float net = 0f;
+            float level = 0f;
+            float cut = b - input[i];
 
             for (int dy = -1; dy <= 1; dy++)
             {
@@ -377,15 +461,20 @@ namespace NoiseTool.Stages
                     float bn = terrain[ny * width + nx];
                     if (bn <= seaLevel) continue;
 
-                    float dist = (dx != 0 && dy != 0) ? 1.41421356f : 1f;
+                    bool diagonal = dx != 0 && dy != 0;
+                    float dist = diagonal ? 1.41421356f : 1f;
                     float limit = talus * dist;
 
                     if (bn - b > limit) net += (bn - b - limit);
                     else if (b - bn > limit) net -= (b - bn - limit);
+
+                    level += (diagonal ? 0.5f : 1f) * ((bn - input[ny * width + nx]) - cut);
                 }
             }
 
-            float result = b + rate * net * 0.125f;
+            // Creep's weights sum to 6, so at 1 the cell's cut would move all the way to its
+            // neighbours' mean; the stage keeps it under that.
+            float result = b + rate * net * 0.125f + creep * level * (1f / 6f);
             if (protectCoast != 0) result = Hlsl.Max(result, coastFloor);
             terrainNext[i] = result;
         }

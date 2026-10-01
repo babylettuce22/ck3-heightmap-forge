@@ -170,15 +170,13 @@ namespace NoiseTool.Pipeline
         public string BakeKey(PipelineStage stage)
         {
             var sb = new StringBuilder();
-            sb.Append(BaseWidth).Append('x').Append(BaseHeight)
-              .Append("|seed=").Append(MasterSeed)
-              .Append("|sea=").Append(SeaLevel.ToString("R", CultureInfo.InvariantCulture));
+            AppendBakeHeader(sb);
 
             bool reached = false;
             foreach (var s in Stages)
             {
                 if (!s.Enabled) continue;
-                sb.Append('|').Append(s.Fingerprint());
+                AppendStage(sb, s, isPreview: false);
                 if (ReferenceEquals(s, stage)) { reached = true; break; }
             }
 
@@ -225,22 +223,65 @@ namespace NoiseTool.Pipeline
         /// so without that marker the first would be served from cache in place of the second.
         /// </summary>
         private string PreviewSignature(List<PipelineStage> active, int index, int width, int height)
+            => Signature(active, index + 1, isPreview: true, width, height);
+
+        /// <summary>
+        /// The key a run of this kind files a result under — <see cref="PreviewSignature"/>'s form
+        /// for a preview, <see cref="BakeKey"/>'s otherwise — over the first
+        /// <paramref name="count"/> stages of <paramref name="active"/>. Read live: it describes
+        /// the settings as they stand at the moment of the call.
+        /// </summary>
+        private string Signature(List<PipelineStage> active, int count, bool isPreview, int width, int height)
         {
             var sb = new StringBuilder();
-            sb.Append(width).Append('x').Append(height)
-              .Append("|seed=").Append(MasterSeed)
-              .Append("|sea=").Append(SeaLevel.ToString("R", CultureInfo.InvariantCulture))
-              // Not redundant with the base size: this is what Upscale stages clamp themselves
-              // against, so the same chain from the same base lands at a different resolution
-              // depending on it.
-              .Append("|budget=").Append(PreviewLongEdge);
+            if (isPreview) AppendPreviewHeader(sb, width, height);
+            else AppendBakeHeader(sb);
 
-            for (int i = 0; i <= index; i++)
-            {
-                var s = active[i];
-                sb.Append('|').Append(s.Fingerprint());
-                if (s.RequiresBake) sb.Append(IsBakeValid(s) ? "#baked" : "#skipped");
-            }
+            for (int i = 0; i < count; i++) AppendStage(sb, active[i], isPreview);
+            return sb.ToString();
+        }
+
+        private void AppendBakeHeader(StringBuilder sb)
+            => sb.Append(BaseWidth).Append('x').Append(BaseHeight)
+                 .Append("|seed=").Append(MasterSeed)
+                 .Append("|sea=").Append(SeaLevel.ToString("R", CultureInfo.InvariantCulture));
+
+        private void AppendPreviewHeader(StringBuilder sb, int width, int height)
+            => sb.Append(width).Append('x').Append(height)
+                 .Append("|seed=").Append(MasterSeed)
+                 .Append("|sea=").Append(SeaLevel.ToString("R", CultureInfo.InvariantCulture))
+                 // Not redundant with the base size: this is what Upscale stages clamp themselves
+                 // against, so the same chain from the same base lands at a different resolution
+                 // depending on it.
+                 .Append("|budget=").Append(PreviewLongEdge);
+
+        private void AppendStage(StringBuilder sb, PipelineStage s, bool isPreview)
+        {
+            sb.Append('|').Append(s.Fingerprint());
+            if (isPreview && s.RequiresBake) sb.Append(IsBakeValid(s) ? "#baked" : "#skipped");
+        }
+
+        /// <summary>
+        /// The key for what stage <paramref name="index"/> is about to produce, given
+        /// <paramref name="inHand"/> — the key of the field it will be handed — or null when that
+        /// field no longer matches the settings of the stages above it.
+        ///
+        /// Taken before the stage runs, never after. The UI edits settings while a run is on a
+        /// worker thread, and a key read once the stage has finished files its output under
+        /// whatever the user moved to in the meantime; the next run then takes that entry as
+        /// current and shows — or, for a bake, exports — a result for settings no longer on
+        /// screen. The stages above need the same care: one edited after it ran has left every
+        /// result below it built from the old value, so from there on nothing is cached.
+        /// </summary>
+        private string? Extend(string? inHand, List<PipelineStage> active, int index, bool isPreview, int width, int height)
+        {
+            if (inHand is null) return null;
+
+            string above = Signature(active, index, isPreview, width, height);
+            if (above != inHand) return null;
+
+            var sb = new StringBuilder(above);
+            AppendStage(sb, active[index], isPreview);
             return sb.ToString();
         }
 
@@ -269,6 +310,11 @@ namespace NoiseTool.Pipeline
             PipelineStage? resumedFrom = null;
             int start = 0;
 
+            // The key of the field in hand: what it was computed from, in the form this run files
+            // its caches under, built up a stage at a time from each stage's settings as they stood
+            // when it ran. Null once one of those has been edited since — see Extend.
+            string? inHand = Signature(active, 0, isPreview, baseWidth, baseHeight);
+
             // Either kind of cache already encodes everything upstream of it, so the preview can
             // start there and skip regenerating the whole chain. Walking from the end takes
             // whichever valid cache sits latest, which is always the one that saves most.
@@ -284,6 +330,7 @@ namespace NoiseTool.Pipeline
                         // are given, and this one has to stay pristine for the next run.
                         field = cached.PreviewResult.Clone();
                         start = i + 1;
+                        inHand = cached.PreviewKey;
 
                         // The cache encodes the upstream stages' *output*, including the fact
                         // that any unbaked ones contributed nothing. They still have to be
@@ -316,6 +363,7 @@ namespace NoiseTool.Pipeline
                     field = baked.Resample(tw, th);
                     resumedFrom = active[i];
                     start = i + 1;
+                    inHand = Signature(active, i + 1, isPreview, baseWidth, baseHeight);
                     break;
                 }
             }
@@ -324,9 +372,13 @@ namespace NoiseTool.Pipeline
             {
                 token.ThrowIfCancellationRequested();
                 var stage = active[i];
+                string? key = Extend(inHand, active, i, isPreview, baseWidth, baseHeight);
 
                 if (field is null && !stage.IsGenerator)
+                {
+                    inHand = key;
                     continue; // Nothing to modify yet — skip until a generator has run.
+                }
 
                 if (stage.RequiresBake)
                 {
@@ -334,6 +386,9 @@ namespace NoiseTool.Pipeline
                     {
                         status?.Report($"[{i + 1}/{active.Count}] {stage.DisplayName} (cached)");
                         field = stage.BakedResult!.Clone();
+
+                        // A valid bake is current by definition, whatever happened above it.
+                        inHand = stage.BakedKey;
                         continue;
                     }
 
@@ -342,6 +397,7 @@ namespace NoiseTool.Pipeline
                         // Too expensive to run live, and a preview-resolution approximation
                         // would not match the export. Leave it out and say so.
                         skipped.Add(stage);
+                        inHand = key;
                         continue;
                     }
                 }
@@ -363,20 +419,25 @@ namespace NoiseTool.Pipeline
                 };
 
                 field = stage.Process(field, ctx);
+                inHand = key;
 
-                if (stage.RequiresBake && !isPreview && baseWidth == BaseWidth && baseHeight == BaseHeight)
+                // Filed under the key taken before the stage ran, and not at all when there is
+                // none: see Extend.
+                if (key is not null && stage.RequiresBake && !isPreview
+                    && baseWidth == BaseWidth && baseHeight == BaseHeight)
                 {
                     stage.BakedResult = field.Clone();
-                    stage.BakedKey = BakeKey(stage);
+                    stage.BakedKey = key;
                 }
 
-                if (isPreview && (long)field.Width * field.Height <= MaxPreviewCacheCells)
+                bool fits = (long)field.Width * field.Height <= MaxPreviewCacheCells;
+                if (isPreview && fits && key is not null)
                 {
                     // A private copy, for the same reason the resume path hands out one.
                     stage.PreviewResult = field.Clone();
-                    stage.PreviewKey = PreviewSignature(active, i, baseWidth, baseHeight);
+                    stage.PreviewKey = key;
                 }
-                else if (isPreview)
+                else if (isPreview && !fits)
                 {
                     stage.DiscardPreview();
                 }

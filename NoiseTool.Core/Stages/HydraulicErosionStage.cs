@@ -28,8 +28,30 @@ namespace NoiseTool.Stages
     ///
     /// The length scales the simulation produces are still counted in cells, not in map
     /// fractions: drainage basins cannot exceed roughly 1/evaporation cells across, and
-    /// information travels at most one cell per step. Those remain resolution-dependent and
-    /// are not addressed here.
+    /// information travels at most one cell per step. Left alone, the same settings carve mature
+    /// valleys on a small map and shallow gullies on a large one.
+    ///
+    /// <b>Tuned At Height</b> addresses that. Given the map height the settings were tuned at, a
+    /// run at another size multiplies the iterations by the size ratio and divides the
+    /// evaporation by it, so water travels the same share of the map and basins stay the same
+    /// share across. Measured by baking one preset at a reference size and at 0.5x, 2x and 4x it,
+    /// and comparing what erosion carved once scaled back to a common size: unscaled, the depth of
+    /// the deepest cuts ran from 1.6x the reference (half size) to 0.26x (four times), and with the
+    /// rule it stayed within 0.99-1.01x at every size, on both a noise preset and a layout preset,
+    /// with the carved pattern's correlation to the reference rising from 0.81 to 0.91 at four
+    /// times. Scaling rain as well, or the erosion and deposition rates, undershot the depth;
+    /// scaling by the square root of the ratio fell between. Zero leaves the settings literal at
+    /// every size, as before.
+    ///
+    /// <b>Diagonal Flow</b> and <b>Soil Creep</b> answer grid striping. With four pipes, water
+    /// crosses a gentle slope only along the grid's axes, so each row or column drains and cuts
+    /// on its own, and the slope ends up combed into parallel furrows along whichever axis it
+    /// faces. On an 8192x4096 inland-sea bake, 60% of the carved relief at 5-12 px wavelength ran
+    /// within 15 degrees of an axis (a third is chance). Corner pipes brought that to 41%; creep
+    /// on the cut then halved the furrow relief under ~6 px (rms 1.42 to 0.67 of 255) while
+    /// valley-scale cutting rose 10% and mountain detail was kept. Two things tried alongside
+    /// did not help: spreading each cell's cut over its 3x3 neighbourhood only widened the
+    /// stripes, and creep on the whole terrain rather than the cut blunted the ridges.
     /// </summary>
     public sealed class HydraulicErosionStage : PipelineStage
     {
@@ -107,6 +129,15 @@ namespace NoiseTool.Stages
                 Tooltip = "Fraction of water lost per step. Raising it shortens flow paths and "
                         + "forces sediment to drop sooner.",
             },
+            new BoolParam
+            {
+                Key = "diagonalFlow", Label = "Diagonal Flow", Group = "Simulation",
+                Default = true,
+                Tooltip = "Let water flow to the corner neighbours as well as the four sides. "
+                        + "Without it, water crosses a slope only along the pixel grid and gentle "
+                        + "slopes erode into stripes along the grid's axes. Costs about a third "
+                        + "more time.",
+            },
 
             new FloatParam
             {
@@ -165,6 +196,26 @@ namespace NoiseTool.Stages
                 Min = 1, Max = 25, Default = 4,
                 Tooltip = "Thermal weathering is cheap but does not need to run every step.",
             },
+            new FloatParam
+            {
+                Key = "creep", Label = "Soil Creep", Group = "Thermal Weathering",
+                Min = 0f, Max = 0.9f, Default = 0.4f, Decimals = 2,
+                Tooltip = "Slow levelling of what erosion has cut, on every slope however gentle, "
+                        + "each time weathering runs. It rounds off rills too narrow to be valleys "
+                        + "and leaves the valleys, and the ridges the earlier stages drew, alone. "
+                        + "0 turns it off.",
+            },
+
+            new IntParam
+            {
+                Key = "referenceHeight", Label = "Tuned At Height", Group = "Resolution",
+                Min = 0, Max = 32768, Default = 0,
+                Tooltip = "The map height, in pixels, these settings were tuned at. Set it and a run "
+                        + "at any other size scales the iterations up and the evaporation down with "
+                        + "the size, so valleys reach the same share of the map and cut to the same "
+                        + "depth whatever resolution you export at. 0 takes the settings literally "
+                        + "at every size, which carves shallower the bigger the map.",
+            },
 
             new BoolParam
             {
@@ -189,10 +240,19 @@ namespace NoiseTool.Stages
 
             float relief = p.GetFloat("reliefRatio") * h;
 
-            int iterations = p.GetInt("iterations");
+            // Tuned At Height: time and evaporation follow the size, so water covers the same share
+            // of the map. See the class summary for how the rule was chosen.
+            int reference = p.GetInt("referenceHeight");
+            double sizeRatio = reference > 0 ? (double)h / reference : 1.0;
+
+            int iterations = Math.Clamp((int)Math.Round(p.GetInt("iterations") * sizeRatio), 1, 20000);
             float dt = p.GetFloat("timeStep");
             float rain = p.GetFloat("rain");
-            float retain = 1f - Math.Clamp(p.GetFloat("evaporation"), 0f, 1f);
+            float evaporation = (float)(p.GetFloat("evaporation") / sizeRatio);
+            float retain = 1f - Math.Clamp(evaporation, 0f, 1f);
+
+            if (reference > 0 && Math.Abs(sizeRatio - 1) > 1e-3)
+                ctx.Status?.Report($"erosion scaled x{sizeRatio:0.##} for {h} px (tuned at {reference}): {iterations} steps");
 
             float capacity = p.GetFloat("capacity");
             float dissolve = p.GetFloat("dissolve");
@@ -204,6 +264,9 @@ namespace NoiseTool.Stages
             float thermalRate = p.GetFloat("thermalRate");
             int thermalEvery = p.GetInt("thermalEvery");
             bool thermal = talus > 0f && thermalRate > 0f;
+            float creep = p.GetFloat("creep");
+            bool weather = thermal || creep > 0f;
+            int diagonal = p.GetBool("diagonalFlow") ? 1 : 0;
 
             int protectCoast = p.GetBool("protectCoast") ? 1 : 0;
             float seaLevel = ctx.SeaLevel * relief;
@@ -224,8 +287,19 @@ namespace NoiseTool.Stages
             using var sedimentNext = device.AllocateReadWriteBuffer<float>(scaled.Length);
             using var flux = device.AllocateReadWriteBuffer<Float4>(scaled.Length);
 
+            // Unused buffers are stood in for by ones the kernels already hold, so each kernel
+            // has one signature: without corner pipes nothing reads the second flux buffer, and
+            // without creep the input is the terrain itself, which makes every cut zero.
+            using var fluxCorners = diagonal != 0 ? device.AllocateReadWriteBuffer<Float4>(scaled.Length) : null;
+            using var inputCopy = creep > 0f ? device.AllocateReadWriteBuffer(scaled) : null;
+            var fluxD = fluxCorners ?? flux;
+
             var src = terrain;
             var dst = terrainNext;
+
+            // Sediment ping-pongs like terrain, which spares a copy pass every step.
+            var sed = sediment;
+            var sedSpare = sedimentNext;
 
             for (int step = 0; step < iterations; step++)
             {
@@ -236,23 +310,25 @@ namespace NoiseTool.Stages
 
                 device.For(w, h, new AddRainKernel(water, src, w, h, rain * dt, seaLevel));
                 // Use 0.98f damping to suppress standing waves and sloshing across cell boundaries
-                device.For(w, h, new FluxKernel(src, water, flux, w, h, dt, 9.81f, 0.98f));
-                device.For(w, h, new ApplyFluxKernel(water, flux, w, h, dt));
+                device.For(w, h, new FluxKernel(src, water, flux, fluxD, w, h, dt, 9.81f, 0.98f, diagonal));
+                device.For(w, h, new ApplyFluxKernel(water, flux, fluxD, w, h, dt, diagonal));
 
                 device.For(w, h, new ErodeDepositKernel(
-                    src, dst, water, sediment, flux, w, h,
-                    capacity, dissolve, deposit, minTilt, channelThreshold, seaLevel, coastFloor, protectCoast));
+                    src, dst, water, sed, flux, fluxD, w, h,
+                    capacity, dissolve, deposit, minTilt, channelThreshold, seaLevel, coastFloor, protectCoast,
+                    diagonal));
                 (src, dst) = (dst, src);
 
-                device.For(w, h, new AdvectSedimentKernel(sediment, sedimentNext, water, flux, w, h, dt));
-                device.For(w, h, new CopyKernel(sedimentNext, sediment, w, h));
+                device.For(w, h, new AdvectSedimentKernel(sed, sedSpare, water, flux, fluxD, w, h, dt, diagonal));
+                (sed, sedSpare) = (sedSpare, sed);
 
-                device.For(w, h, new EvaporateKernel(water, sediment, src, w, h, retain, seaLevel, coastFloor, protectCoast));
+                device.For(w, h, new EvaporateKernel(water, sed, src, w, h, retain, seaLevel, coastFloor, protectCoast));
 
-                if (thermal && step % thermalEvery == 0)
+                if (weather && step % thermalEvery == 0)
                 {
                     device.For(w, h, new ThermalKernel(
-                        src, dst, w, h, talus, thermalRate, seaLevel, coastFloor, protectCoast));
+                        src, dst, inputCopy ?? src, w, h, talus, thermal ? thermalRate : 0f, creep,
+                        seaLevel, coastFloor, protectCoast));
                     (src, dst) = (dst, src);
                 }
             }
@@ -261,6 +337,8 @@ namespace NoiseTool.Stages
             {
                 var fx = new Float4[scaled.Length];
                 flux.CopyTo(fx);
+                var gx = new Float4[diagonal != 0 ? scaled.Length : 0];
+                fluxCorners?.CopyTo(gx);
                 var wd = new float[scaled.Length];
                 water.CopyTo(wd);
 
@@ -275,6 +353,14 @@ namespace NoiseTool.Stages
                         var f = fx[i];
                         float qx = 0.5f * ((fx[i - 1].Y - f.X) + (f.Y - fx[i + 1].X));
                         float qy = 0.5f * ((fx[i - w].W - f.Z) + (f.W - fx[i + w].Z));
+                        if (diagonal != 0)
+                        {
+                            // As the kernels count them: each corner pipe one cell along both axes.
+                            float ul = gx[i].X + gx[i + w + 1].X, ur = gx[i].Y + gx[i + w - 1].Y;
+                            float dl = gx[i].Z + gx[i - w + 1].Z, dr = gx[i].W + gx[i - w - 1].W;
+                            qx += 0.5f * (ur + dr - ul - dl);
+                            qy += 0.5f * (dl + dr - ul - ur);
+                        }
                         float q = MathF.Sqrt(qx * qx + qy * qy);
                         discharges.Add(q);
                         speeds.Add(q / MathF.Max(wd[i], 1e-5f));

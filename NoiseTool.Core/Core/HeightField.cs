@@ -103,6 +103,26 @@ namespace NoiseTool.Core
         /// Catmull-Rom resample. Slower than bilinear but keeps ridge lines crisp instead of
         /// rounding them off, which matters when magnifying eroded terrain several times over.
         /// </summary>
+        /// <summary>
+        /// Holds an interpolated value between the two samples it sits between.
+        ///
+        /// Catmull-Rom has negative lobes, so at a sharp rise it dips below the lower sample
+        /// before climbing — ringing. On a heightmap that is not a cosmetic wobble: CK3 spends
+        /// only 0.075 of the range below the waterline, so an undershoot at the foot of a
+        /// mountain crosses it and the map grows a thin moat tracing every landform, which is
+        /// what <c>Clamp01</c> cannot catch because the value never leaves [0, 1].
+        ///
+        /// Bounding to the bracketing pair makes the interpolation monotone between samples, so
+        /// it can no longer invent a minimum or a maximum that is in none of the data. Where the
+        /// curve was already well behaved — which is most of the map — this changes nothing, so
+        /// the sharpness that makes Catmull-Rom worth using over bilinear survives.
+        /// </summary>
+        private static float Bounded(float value, float a, float b)
+        {
+            float lo = MathF.Min(a, b), hi = MathF.Max(a, b);
+            return value < lo ? lo : (value > hi ? hi : value);
+        }
+
         public HeightField ResampleCubic(int newWidth, int newHeight)
         {
             if (newWidth == Width && newHeight == Height) return Clone();
@@ -132,10 +152,10 @@ namespace NoiseTool.Core
                         float p1 = Data[yy + Math.Clamp(x0, 0, Width - 1)];
                         float p2 = Data[yy + Math.Clamp(x0 + 1, 0, Width - 1)];
                         float p3 = Data[yy + Math.Clamp(x0 + 2, 0, Width - 1)];
-                        col[j] = CatmullRom(p0, p1, p2, p3, tx);
+                        col[j] = Bounded(CatmullRom(p0, p1, p2, p3, tx), p1, p2);
                     }
 
-                    dst.Data[row + x] = CatmullRom(col[0], col[1], col[2], col[3], ty);
+                    dst.Data[row + x] = Bounded(CatmullRom(col[0], col[1], col[2], col[3], ty), col[1], col[2]);
                 }
             });
             return dst;

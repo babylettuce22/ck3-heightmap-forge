@@ -140,6 +140,40 @@ namespace NoiseTool.Stages
             return sea + MathF.Max(above * KeepAboveWater, 1f / 65535f);
         }
 
+        /// <summary>
+        /// <see cref="LandFloor"/> reflected: the highest value a stage may raise a piece of
+        /// seabed to, given how deep that seabed started.
+        ///
+        /// The failure it prevents is the same one upside down. A stage that lifts the floor —
+        /// the crest half of a zero-mean field, a deposition pass — meets no headroom in the
+        /// shallows, so a flat clamp at the waterline turns the first cells offshore into a
+        /// dead-level shelf hard against the beach. That is exactly the apron CK3 draws as wet
+        /// ground with the terrain texture showing through. Capping the lift at a share of the
+        /// cell's existing depth keeps the profile monotonic, so the shore drop stays a drop.
+        /// </summary>
+        public static float SeabedCeiling(float height, float sea)
+        {
+            float below = sea - height;
+            if (below <= 0f) return height;
+            return sea - MathF.Max(below * KeepAboveWater, 1f / 65535f);
+        }
+
+        /// <summary>
+        /// A cap that rounds off instead of cutting: heights below <c>ceiling - knee</c> pass
+        /// through, and above it they approach <paramref name="ceiling"/> exponentially without
+        /// reaching it. Continuous in value and slope, and monotonic, so a crest pushed well past
+        /// the cap still stands a little above one that only just met it.
+        ///
+        /// A hard clamp turns every overshooting crest into a dead-level summit at exactly the
+        /// ceiling, and on a heightmap those read as snowfields with no shading at all.
+        /// </summary>
+        public static float SoftCeiling(float v, float ceiling, float knee)
+        {
+            float start = ceiling - knee;
+            if (v <= start) return v;
+            return start + knee * (1f - MathF.Exp(-(v - start) / knee));
+        }
+
         public static float Smoothstep(float edge0, float edge1, float v)
         {
             float t = Math.Clamp((v - edge0) / MathF.Max(edge1 - edge0, 1e-6f), 0f, 1f);
