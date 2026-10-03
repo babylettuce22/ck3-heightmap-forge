@@ -24,6 +24,7 @@ namespace NoiseTool.Pipeline
             new("Contrast", "Terrain", () => new ContrastStage()),
             new("Hydraulic Erosion (GPU)", "Erode", () => new HydraulicErosionStage()),
             new("Upscale", "Resolution", () => new UpscaleStage()),
+            new("Remove Tiny Islands", "Cleanup", () => new TinyIslandStage()),
         };
 
         private static readonly Lazy<Dictionary<string, StageDescriptor>> ByTypeName =

@@ -15,8 +15,14 @@ namespace NoiseTool.UI
         public ParameterPanel()
         {
             AutoScroll = true;
-            Padding = new Padding(8, 6, 8, 12);
+            Padding = Pad(8, 6, 8, 12);
         }
+
+        // Sizes below are written for 96 DPI. The host runs DPI-aware, so fonts grow on a scaled
+        // display while a bare pixel count would not, and the text would clip; these scale them.
+        private int S(int logical) => (int)Math.Round(logical * DeviceDpi / 96.0);
+
+        private Padding Pad(int left, int top, int right, int bottom) => new(S(left), S(top), S(right), S(bottom));
 
         public void Bind(PipelineStage? stage)
         {
@@ -40,7 +46,7 @@ namespace NoiseTool.UI
                     Text = "Select a stage to edit its settings.",
                     ForeColor = UiStyle.DimText,
                     AutoSize = true,
-                    Location = new Point(10, 10),
+                    Location = new Point(S(10), S(10)),
                 });
                 ResumeLayout();
                 return;
@@ -53,7 +59,7 @@ namespace NoiseTool.UI
                 AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 ColumnCount = 2,
                 GrowStyle = TableLayoutPanelGrowStyle.AddRows,
-                Padding = new Padding(0, 0, SystemInformation.VerticalScrollBarWidth + 4, 0),
+                Padding = new Padding(0, 0, SystemInformation.VerticalScrollBarWidth + S(4), 0),
             };
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 42f));
             table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 58f));
@@ -65,8 +71,8 @@ namespace NoiseTool.UI
                     Text = stage.Description,
                     ForeColor = UiStyle.DimText,
                     AutoSize = true,
-                    MaximumSize = new Size(320, 0),
-                    Margin = new Padding(2, 2, 2, 10),
+                    MaximumSize = new Size(S(320), 0),
+                    Margin = Pad(2, 2, 2, 10),
                 };
                 table.Controls.Add(desc);
                 table.SetColumnSpan(desc, 2);
@@ -84,7 +90,7 @@ namespace NoiseTool.UI
                         Font = new Font(Font.FontFamily, 7.5f, FontStyle.Bold),
                         ForeColor = UiStyle.GroupHeader,
                         AutoSize = true,
-                        Margin = new Padding(2, 12, 2, 2),
+                        Margin = Pad(2, 12, 2, 2),
                     };
                     table.Controls.Add(header);
                     table.SetColumnSpan(header, 2);
@@ -95,12 +101,12 @@ namespace NoiseTool.UI
                     Text = def.Label,
                     AutoSize = true,
                     Anchor = AnchorStyles.Left,
-                    Margin = new Padding(4, 7, 4, 4),
+                    Margin = Pad(4, 7, 4, 4),
                 };
                 if (!string.IsNullOrEmpty(def.Tooltip)) _tips.SetToolTip(label, def.Tooltip);
 
                 Control editor = BuildEditor(def);
-                editor.Margin = new Padding(2, 3, 2, 3);
+                editor.Margin = Pad(2, 3, 2, 3);
                 if (!string.IsNullOrEmpty(def.Tooltip)) _tips.SetToolTip(editor, def.Tooltip);
 
                 table.Controls.Add(label);
@@ -124,13 +130,13 @@ namespace NoiseTool.UI
 
         private Control BuildFile(FileParam def, string current)
         {
-            var host = new Panel { Height = 26, Dock = DockStyle.Fill };
+            var host = new Panel { Height = S(26), Dock = DockStyle.Fill };
 
             var browse = new Button
             {
                 Text = "…",
                 Dock = DockStyle.Right,
-                Width = 30,
+                Width = S(30),
                 FlatStyle = FlatStyle.System,
             };
 
@@ -166,13 +172,13 @@ namespace NoiseTool.UI
         private Control BuildFloat(FloatParam def, float current)
         {
             const int Ticks = 1000;
-            var host = new Panel { Height = 26, Dock = DockStyle.Fill, AutoSize = false };
+            var host = new Panel { Height = S(26), Dock = DockStyle.Fill, AutoSize = false };
             current = Math.Clamp(current, def.Min, def.Max);
 
             var num = new NumericUpDown
             {
                 Dock = DockStyle.Right,
-                Width = 68,
+                Width = S(68),
                 DecimalPlaces = def.Decimals,
                 Minimum = (decimal)def.Min,
                 Maximum = (decimal)def.Max,
@@ -222,14 +228,14 @@ namespace NoiseTool.UI
             var num = new NumericUpDown
             {
                 Dock = DockStyle.Left,
-                Width = 68,
+                Width = S(68),
                 Minimum = def.Min,
                 Maximum = def.Max,
                 Value = Math.Clamp(current, def.Min, def.Max),
             };
             num.ValueChanged += (_, _) => Commit(def.Key, (int)num.Value);
 
-            var host = new Panel { Height = 26, Dock = DockStyle.Fill };
+            var host = new Panel { Height = S(26), Dock = DockStyle.Fill };
             host.Controls.Add(num);
             return host;
         }
@@ -257,20 +263,20 @@ namespace NoiseTool.UI
             combo.SelectedIndex = Math.Clamp(current, 0, def.Options.Length - 1);
             combo.SelectedIndexChanged += (_, _) => Commit(def.Key, combo.SelectedIndex);
 
-            var host = new Panel { Height = 26, Dock = DockStyle.Fill };
+            var host = new Panel { Height = S(26), Dock = DockStyle.Fill };
             host.Controls.Add(combo);
             return host;
         }
 
         private Control BuildSeed(SeedParam def, int current)
         {
-            var host = new Panel { Height = 26, Dock = DockStyle.Fill };
+            var host = new Panel { Height = S(26), Dock = DockStyle.Fill };
 
             var dice = new Button
             {
                 Text = "\U0001F3B2",
                 Dock = DockStyle.Right,
-                Width = 32,
+                Width = S(32),
                 FlatStyle = FlatStyle.System,
             };
 
