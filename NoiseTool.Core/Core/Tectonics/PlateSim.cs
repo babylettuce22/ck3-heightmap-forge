@@ -20,6 +20,12 @@ namespace NoiseTool.Core.Tectonics
         /// <summary>Contact, in cell-steps per root of continental area, before two plates weld.</summary>
         public float SutureAfter { get; init; } = 70f;
         public int Seed { get; init; }
+        /// <summary>
+        /// A hand-made start (<see cref="PlateStart.Encode"/>), or null to scatter the plates from
+        /// the seed. With one, <see cref="Plates"/> is ignored (the start has its own) and the land
+        /// painted in it is added to the seed's cratons.
+        /// </summary>
+        public string? Start { get; init; }
 
         public int Height => Width / 2;
     }
@@ -135,7 +141,10 @@ namespace NoiseTool.Core.Tectonics
             var noise = new SimplexNoise(s.Seed + 1);
             var warp = new SimplexNoise(s.Seed + 2);
 
-            // Cratons: thresholded periodic noise, biased by the layout asked for.
+            var start = PlateStart.Decode(s.Start);
+
+            // Cratons: thresholded periodic noise, biased by the layout asked for and by any land
+            // painted in a hand-made start.
             float cx1 = (float)_rng.NextDouble(), cy1 = 0.3f + 0.4f * (float)_rng.NextDouble();
             var field = new float[n];
             Parallel.For(0, H, y =>
@@ -150,6 +159,7 @@ namespace NoiseTool.Core.Tectonics
                         CratonLayout.TwoMasses => 0.5f * MathF.Max(Blob(u, v, cx1, cy1, 0.2f), Blob(u, v, cx1 + 0.5f, 1f - cy1, 0.2f)),
                         _ => 0f,
                     };
+                    if (start is not null) f += PlateStart.PaintStrength * start.PaintAt(u, v);
                     field[y * W + x] = f;
                 }
             });
@@ -169,13 +179,43 @@ namespace NoiseTool.Core.Tectonics
                 }
             }
 
-            // Plates: warped, weighted Voronoi on the torus.
-            var seeds = new List<(float X, float Y, float Wt)>();
-            for (int k = 0; k < Math.Max(2, s.Plates); k++)
+            // Plates: warped, weighted Voronoi on the torus. Seeds from the hand-made start when there
+            // is one (several seeds of one group make one plate), otherwise scattered from the seed.
+            var seeds = new List<(float X, float Y, float Wt, int Plate)>();
+            if (start is not null)
             {
-                seeds.Add(((float)_rng.NextDouble(), (float)_rng.NextDouble(), 0.08f * (float)_rng.NextDouble()));
-                float ang = (float)(_rng.NextDouble() * Math.PI * 2), sp = (0.25f + 0.35f * (float)_rng.NextDouble()) * s.Speed;
-                Plates.Add(new Plate { Vx = MathF.Cos(ang) * sp, Vy = MathF.Sin(ang) * sp });
+                var groups = start.Groups.ToList();
+                foreach (int g in groups)
+                {
+                    var root = start.Seeds.First(p => p.Group == g);
+                    float vx = root.Held ? 0f : root.Vx * s.Speed, vy = root.Held ? 0f : root.Vy * s.Speed;
+                    Plates.Add(new Plate { Vx = vx, Vy = vy });
+                }
+                foreach (var p in start.Seeds)
+                    seeds.Add((Wrap01(p.X), Wrap01(p.Y), p.Weight, groups.IndexOf(p.Group)));
+            }
+            else
+            {
+                for (int k = 0; k < Math.Max(2, s.Plates); k++)
+                {
+                    seeds.Add(((float)_rng.NextDouble(), (float)_rng.NextDouble(), 0.08f * (float)_rng.NextDouble(), k));
+                    float ang = (float)(_rng.NextDouble() * Math.PI * 2), sp = (0.25f + 0.35f * (float)_rng.NextDouble()) * s.Speed;
+                    Plates.Add(new Plate { Vx = MathF.Cos(ang) * sp, Vy = MathF.Sin(ang) * sp });
+                }
+            }
+            // The start as it was, for a window to arrange: speeds back in base units.
+            float speed = MathF.Max(s.Speed, 1e-4f);
+            StartUsed = new PlateStart();
+            if (start is not null) Array.Copy(start.Land, StartUsed.Land, start.Land.Length);
+            var startGroups = start?.Groups.ToList();
+            foreach (var sd in seeds)
+            {
+                var pl = Plates[sd.Plate];
+                bool held = start is not null && start.Seeds.Any(p => p.Held && startGroups!.IndexOf(p.Group) == sd.Plate);
+                // A held plate keeps its heading for when it is let go again.
+                var root = start?.Seeds.FirstOrDefault(p => startGroups!.IndexOf(p.Group) == sd.Plate);
+                float vx = held && root is not null ? root.Vx : pl.Vx / speed, vy = held && root is not null ? root.Vy : pl.Vy / speed;
+                StartUsed.Seeds.Add(new PlateSeed(sd.X, sd.Y, sd.Wt, vx, vy, sd.Plate, held));
             }
             Parallel.For(0, H, y =>
             {
@@ -192,13 +232,23 @@ namespace NoiseTool.Core.Tectonics
                         float d = MathF.Sqrt(dx * dx * 4 + dy * dy) - seeds[k].Wt;   // x spans twice the distance
                         if (d < bd) { bd = d; best = k; }
                     }
-                    Owner[y * W + x] = best;
+                    Owner[y * W + x] = seeds[best].Plate;
                 }
             });
             Count();
             _continentAtStart = Plates.Sum(p => p.Continent);
-            Events.Add(new PlateEvent(0, $"{seeds.Count} plates set out, carrying the first continents"));
+            Events.Add(new PlateEvent(0, start is not null
+                ? $"{Plates.Count} plates set out as arranged, carrying the first continents"
+                : $"{Plates.Count} plates set out, carrying the first continents"));
         }
+
+        /// <summary>
+        /// The start this run began from, scattered or hand-made, in <see cref="PlateStart"/>'s
+        /// terms: what a window opens for arranging. Group numbers are plate indices.
+        /// </summary>
+        public PlateStart StartUsed { get; private set; } = new();
+
+        private static float Wrap01(float v) => ((v % 1f) + 1f) % 1f;
 
         /// <summary>A soft round bump on the torus, 1 at its centre.</summary>
         private static float Blob(float u, float v, float cu, float cv, float r)
@@ -503,6 +553,54 @@ namespace NoiseTool.Core.Tectonics
             // No recount here: the counts the next step reads are the ones this step left, so a
             // run taken up again makes the same calls as one that never stopped.
             onFrame?.Invoke(Snapshot());
+        }
+
+        /// <summary>What a plate boundary is doing, as <see cref="Forecast"/> reads it.</summary>
+        public const byte BoundaryNone = 0, BoundaryCollision = 1, BoundarySubduction = 2, BoundaryArc = 3,
+                          BoundaryRift = 4, BoundarySlide = 5;
+
+        /// <summary>
+        /// Every boundary cell's kind under the plates' present motion (0 off boundaries): whether
+        /// the plates either side close or open across it, and whether continent or ocean meets
+        /// there. The same reading the run makes as it goes, so a start can be judged before it
+        /// is run. Reads only; safe between Advance calls.
+        /// </summary>
+        public byte[] Forecast()
+        {
+            int n = W * H;
+            // Each plate's centre (circular mean on the torus): the direction across a boundary.
+            var sx = new double[Plates.Count]; var cx = new double[Plates.Count];
+            var sy = new double[Plates.Count]; var cy = new double[Plates.Count];
+            for (int i = 0; i < n; i++)
+            {
+                int o = Owner[i];
+                double ax = 2 * Math.PI * (i % W) / W, ay = 2 * Math.PI * (i / W) / H;
+                sx[o] += Math.Sin(ax); cx[o] += Math.Cos(ax); sy[o] += Math.Sin(ay); cy[o] += Math.Cos(ay);
+            }
+            var centre = new (float X, float Y)[Plates.Count];
+            for (int k = 0; k < Plates.Count; k++)
+                centre[k] = ((float)((Math.Atan2(sx[k], cx[k]) / (2 * Math.PI) + 1) % 1 * W),
+                             (float)((Math.Atan2(sy[k], cy[k]) / (2 * Math.PI) + 1) % 1 * H));
+
+            var kind = new byte[n];
+            for (int y = 0; y < H; y++)
+                for (int x = 0; x < W; x++)
+                {
+                    int i = y * W + x, a = Owner[i];
+                    int j = Owner[Wrap(x + 1, y)] != a ? Wrap(x + 1, y) : Owner[Wrap(x, y + 1)] != a ? Wrap(x, y + 1) : -1;
+                    if (j < 0) continue;
+                    int b = Owner[j];
+                    float nx = centre[b].X - centre[a].X, ny = centre[b].Y - centre[a].Y;
+                    if (nx > W / 2) nx -= W; if (nx < -W / 2) nx += W;
+                    if (ny > H / 2) ny -= H; if (ny < -H / 2) ny += H;
+                    float l = MathF.Sqrt(nx * nx + ny * ny) + 1e-6f;
+                    nx /= l; ny /= l;
+                    float c = (Plates[a].Vx - Plates[b].Vx) * nx + (Plates[a].Vy - Plates[b].Vy) * ny;
+                    bool la = Crust[i] > 0, lb = Crust[j] > 0;
+                    kind[i] = c > 0.1f ? (la && lb ? BoundaryCollision : la || lb ? BoundarySubduction : BoundaryArc)
+                            : c < -0.1f ? BoundaryRift : BoundarySlide;
+                }
+            return kind;
         }
 
         /// <summary>How many plates hold any ground now. Reads only; safe between Advance calls.</summary>

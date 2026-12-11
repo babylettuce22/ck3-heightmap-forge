@@ -84,7 +84,16 @@ namespace NoiseTool.Stages
         private static readonly List<(PlateSimSettings Key, TectonicFields Fields)> Cache = new();
 
         /// <summary>The simulation settings these parameters and this master seed come to.</summary>
-        public PlateSimSettings SimSettings(int masterSeed) => SimSettings(Params, SeedOf(masterSeed));
+        public PlateSimSettings SimSettings(int masterSeed) => SimSettings(Params, SeedOf(masterSeed)) with { Start = StartLayout };
+
+        /// <summary>
+        /// A hand-made start (<see cref="PlateStart.Encode"/>) to run from instead of scattering the
+        /// plates from the seed, or null. Not a preset parameter (presets hold numbers): set by
+        /// whoever configures the pipeline, and part of <see cref="Fingerprint"/> so caches see it.
+        /// </summary>
+        public string? StartLayout { get; set; }
+
+        public override string Fingerprint() => base.Fingerprint() + ";start=" + (StartLayout ?? "");
 
         /// <summary>The seed this stage runs on for a master seed, as <see cref="Process"/> computes it.</summary>
         public int SeedOf(int masterSeed) => new StageContext { Width = 1, Height = 1, SeaLevel = 0, MasterSeed = masterSeed }
@@ -125,7 +134,7 @@ namespace NoiseTool.Stages
         /// </summary>
         public static TectonicFields Remember(PlateSimSettings settings, PlateSim sim)
         {
-            var fields = TectonicFields.FromSim(sim, ChooseRoll(sim.W, sim.H, sim.Crust));
+            var fields = TectonicFields.FromSim(sim, RollFor(settings, sim));
             lock (CacheGate)
             {
                 Cache.RemoveAll(c => c.Key == settings);
@@ -140,6 +149,13 @@ namespace NoiseTool.Stages
         {
             lock (CacheGate) return Cache.Any(c => c.Key == settings);
         }
+
+        /// <summary>
+        /// Where the map's seams fall for a run: where there is least land, unless the run started
+        /// from a hand-made start, whose coordinates are the map's own and stay put.
+        /// </summary>
+        public static (int X, int Y) RollFor(PlateSimSettings settings, PlateSim sim) =>
+            settings.Start is not null ? (0, 0) : ChooseRoll(sim.W, sim.H, sim.Crust);
 
         /// <summary>
         /// The grid wraps both ways; the map does not. The seams go where there is least land, so
