@@ -25,6 +25,8 @@ namespace NoiseTool.Pipeline
             new("Hydraulic Erosion (GPU)", "Erode", () => new HydraulicErosionStage()),
             new("Upscale", "Resolution", () => new UpscaleStage()),
             new("Remove Tiny Islands", "Cleanup", () => new TinyIslandStage()),
+            new("Tectonic World", "Generate", () => new TectonicWorldStage()),
+            new("Fit to CK3", "Cleanup", () => new Ck3FitStage()),
         };
 
         private static readonly Lazy<Dictionary<string, StageDescriptor>> ByTypeName =
