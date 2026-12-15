@@ -134,6 +134,19 @@ namespace NoiseTool.Core.Tectonics
             return y * W + x;
         }
 
+        /// <summary>The land cells (of 24) around a sea cell that touches a straight coast.</summary>
+        private const int StraightCoast = 10;
+
+        /// <summary>How many of the 24 cells within two of this one are land.</summary>
+        private int LandNear(float[] crust, int x, int y)
+        {
+            int land = 0;
+            for (int dy = -2; dy <= 2; dy++)
+                for (int dx = -2; dx <= 2; dx++)
+                    if ((dx != 0 || dy != 0) && crust[Wrap(x + dx, y + dy)] > 0) land++;
+            return land;
+        }
+
         private void Init()
         {
             var s = Settings;
@@ -469,9 +482,17 @@ namespace NoiseTool.Core.Tectonics
                 // starting share however long the run goes, and grows as coastal plain rather than
                 // anywhere out at sea. Chosen by a hash of cell, step and seed, never the random
                 // stream, so it cannot shift anything else.
+                //
+                // Bays and gaps fill before headlands grow: a cell needs as much land around it as a
+                // straight coast has. Growing from any touching cell made lace, and as collisions
+                // used the solid continents up, an old world became all lace and crumbs.
+                //
+                // Land standing nearly alone sinks again, however thick: volcanoes a trench has
+                // moved away from cool and subside, and would otherwise dot the sea for ever. An arc
+                // still being fed builds faster than this takes away.
                 if (deficit > 0f)
                 {
-                    float chance = Math.Min(0.25f, 0.35f * deficit);
+                    float chance = Math.Min(0.5f, 3f * deficit);
                     uint threshold = (uint)(chance * uint.MaxValue);
                     for (int i = 0; i < n; i++)
                     {
@@ -480,7 +501,18 @@ namespace NoiseTool.Core.Tectonics
                         int x = i % W, y = i / W;
                         if (newCrust[Wrap(x + 1, y)] <= 0 && newCrust[Wrap(x - 1, y)] <= 0
                             && newCrust[Wrap(x, y + 1)] <= 0 && newCrust[Wrap(x, y - 1)] <= 0) continue;
-                        if (Hash(i, step) < threshold) newCrust[i] = 0.04f;
+                        if (Hash(i, step) < threshold && LandNear(newCrust, x, y) >= StraightCoast) newCrust[i] = 0.04f;
+                    }
+                    for (int i = 0; i < n; i++)
+                    {
+                        if (newCrust[i] <= 0f) continue;
+                        int x = i % W, y = i / W;
+                        if (newCrust[Wrap(x + 1, y)] > 0 && newCrust[Wrap(x - 1, y)] > 0
+                            && newCrust[Wrap(x, y + 1)] > 0 && newCrust[Wrap(x, y - 1)] > 0) continue;
+                        if (LandNear(newCrust, x, y) >= StraightCoast) continue;
+                        newCrust[i] -= 0.008f;
+                        if (newCrust[i] > 0f) continue;
+                        newAge[i] = 40f; newCrust[i] = OceanDepth(40f); newYoung[i] = 0; newOro[i] = 0;
                     }
                 }
 
