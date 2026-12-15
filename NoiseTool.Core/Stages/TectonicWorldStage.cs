@@ -282,16 +282,46 @@ namespace NoiseTool.Stages
                 var (vx, vy) = f.PlateVelocity(f.Owner[cy * simW + cx]);
                 float sp = MathF.Sqrt(vx * vx + vy * vy) + 1e-6f;
                 float dx = -vx / sp, dy = -vy / sp;
+                // A plume erupts in bursts and the plate does not slide evenly, so the trail has
+                // clusters and gaps, big islands and stacks, and it bends. Even steps of even size
+                // came out as a string of beads.
                 int count = 5 + rng.Next(5);
+                float px = hx, py = hy;
+                float turn = ((float)rng.NextDouble() - 0.5f) * 0.22f;
                 for (int c = 0; c < count; c++)
                 {
                     float age = c / (float)count;
-                    cones.Add((hx + dx * 0.03f * c + ((float)rng.NextDouble() - 0.5f) * 0.012f,
-                               hy + dy * 0.03f * c + ((float)rng.NextDouble() - 0.5f) * 0.012f,
-                               0.011f + 0.007f * (float)rng.NextDouble() + 0.006f * age,
-                               (0.24f + 0.06f * (float)rng.NextDouble()) * (1f - 0.7f * age), c == 0));
+                    float big = MathF.Pow((float)rng.NextDouble(), 2f);
+                    if (c == 0) big = MathF.Max(big, 0.6f);
+                    float radius = 0.008f + 0.020f * big;
+                    float height = (0.15f + 0.15f * big) * (1f - 0.6f * age);
+                    float side = ((float)rng.NextDouble() - 0.5f) * 0.03f;
+                    float x0 = px - dy * side, y0 = py + dx * side;
+                    cones.Add((x0, y0, radius, height, c == 0));
+
+                    // Larger islands are several volcanoes grown together, not one round cone.
+                    int vents = big > 0.25f ? 1 + rng.Next(3) : rng.Next(2);
+                    for (int e = 0; e < vents; e++)
+                    {
+                        float at = (float)rng.NextDouble() * MathF.Tau;
+                        float off = radius * (0.25f + 0.3f * (float)rng.NextDouble());
+                        float part = 0.5f + 0.35f * (float)rng.NextDouble();
+                        cones.Add((x0 + MathF.Cos(at) * off, y0 + MathF.Sin(at) * off, radius * part, height * part, false));
+                    }
+
+                    float step = 0.014f + 0.055f * MathF.Pow((float)rng.NextDouble(), 1.6f) + radius * 0.5f;
+                    (dx, dy) = (dx * MathF.Cos(turn) - dy * MathF.Sin(turn), dx * MathF.Sin(turn) + dy * MathF.Cos(turn));
+                    px += dx * step; py += dy * step;
                 }
             }
+
+            // The sea that closes the map closes over the volcanoes too.
+            if (edges > 0)
+                cones.RemoveAll(c =>
+                {
+                    float ex = MathF.Min(c.X, aspect - c.X), ey = MathF.Min(c.Y, 1f - c.Y);
+                    return (edges == 2 ? ex : MathF.Min(ex, ey)) < c.R * 1.6f + 0.01f;
+                });
 
             var result = new HeightField(w, h);
             float cellsPerUnit = simH;   // map units: the map is 1 tall, simH cells
@@ -310,11 +340,14 @@ namespace NoiseTool.Stages
                     float land = shoreHere + coastAmp * coast.Fbm(sx * 16f, sy * 16f, 7, 2.1f, 0.58f);
 
                     // Map edges: CK3's map ends at the border, so by default the sea closes it. The
-                    // margin wanders, so the world does not end in a frame.
+                    // margin wanders, so the world does not end in a frame: a little everywhere, and
+                    // broadly into gulfs several margins deep. With only the little, a continent
+                    // reaching the edge was cut off along a ruled line.
                     if (edges > 0)
                     {
                         float wob = 0.5f + 0.5f * coast.Fbm(sx * 5f + 40f, sy * 5f, 3, 2f, 0.5f);
-                        float m = edgeMargin * (0.6f + 0.8f * wob);
+                        float gulf = Smooth(-0.35f, 0.55f, coast.Fbm(sx * 2.6f + 71f, sy * 2.6f + 13f, 4, 2f, 0.5f));
+                        float m = edgeMargin * (0.6f + 0.8f * wob + 3.5f * gulf);
                         float ex = MathF.Min(sx, aspect - sx), ey = MathF.Min(sy, 1f - sy);
                         float d = edges == 2 ? ex : MathF.Min(ex, ey);
                         float fade = Smooth(0f, m, d);
@@ -370,9 +403,9 @@ namespace NoiseTool.Stages
                     foreach (var cone in cones)
                     {
                         float dx = sx - cone.X, dy = sy - cone.Y;
-                        float reach = cone.R * 1.4f;
+                        float reach = cone.R * 1.6f;
                         if (MathF.Abs(dx) > reach || MathF.Abs(dy) > reach) continue;
-                        float bend = 1f + 0.35f * coneNoise.Fbm(sx * 70f, sy * 70f, 3, 2f, 0.5f);
+                        float bend = Math.Clamp(1f + 0.5f * coneNoise.Fbm(sx * 38f, sy * 38f, 3, 2f, 0.4f), 0.5f, 1.6f);
                         float r = MathF.Sqrt(dx * dx + dy * dy) / (cone.R * bend);
                         if (r >= 1f) continue;
                         float cv = cone.H * MathF.Pow(1f - r, 2.3f);
